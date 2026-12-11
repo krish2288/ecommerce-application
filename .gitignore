@@ -82,6 +82,9 @@ junit/
 .env
 .env.*
 !.env.example
+docker-compose.override.yml
+**/docker-compose.override.yml
+*.local.sql
 
 # --- Secrets, Keys & Credentials ---
 *.pem
