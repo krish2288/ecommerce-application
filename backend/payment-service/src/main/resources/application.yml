@@ -1,0 +1,94 @@
+server:
+  port: ${PAYMENT_SERVICE_PORT:8085}
+
+spring:
+  application:
+    name: payment-service
+  config:
+    # Load the centralized root .env regardless of launch working directory.
+    import:
+      - optional:file:.env[.properties]
+      - optional:file:../.env[.properties]
+      - optional:file:../../.env[.properties]
+  datasource:
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:3306}/${MYSQL_PAYMENT_DB}?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+    username: ${MYSQL_APP_USER}
+    password: ${MYSQL_APP_PASSWORD}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      # Constrain pool size for local multi-service development on 8 GB RAM
+      maximum-pool-size: 5
+      minimum-idle: 1
+      connection-timeout: 10000
+      idle-timeout: 300000
+      max-lifetime: 1800000
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    show-sql: false
+    properties:
+      hibernate:
+        format_sql: false
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: false
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      acks: all
+      retries: 3
+    consumer:
+      group-id: payment-service-group
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    listener:
+      # Manual acknowledgment ensures offsets are committed only after durable validation completes.
+      ack-mode: manual_immediate
+
+# No default secret fallback: startup fails fast if JWT_SECRET is missing.
+jwt:
+  secret: ${JWT_SECRET}
+
+services:
+  order:
+    url: ${ORDER_SERVICE_URL:http://localhost:8084}
+  http:
+    connect-timeout-ms: 3000
+    read-timeout-ms: 5000
+
+payment:
+  currency: ${PAYMENT_DEFAULT_CURRENCY:USD}
+  gateway:
+    simulated:
+      # Explicitly marks the development-only simulated gateway and prevents accidental production reliance.
+      enabled: ${PAYMENT_SIMULATED_GATEWAY_ENABLED:true}
+      default-outcome: ${PAYMENT_SIMULATED_DEFAULT_OUTCOME:SUCCEEDED}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: when_authorized
+
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /swagger-ui.html
+
+logging:
+  level:
+    root: INFO
+    com.ecommerce.payment: INFO
+    org.springframework.kafka: INFO
+    org.springframework.security: WARN
+    org.hibernate.SQL: WARN
