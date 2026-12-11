@@ -1,0 +1,179 @@
+package com.ecommerce.order.controller;
+
+import com.ecommerce.order.config.SecurityConfig;
+import com.ecommerce.order.dto.CartDTO;
+import com.ecommerce.order.dto.OrderDTO;
+import com.ecommerce.order.entity.Order;
+import com.ecommerce.order.exception.GlobalExceptionHandler;
+import com.ecommerce.order.security.AuthenticatedUser;
+import com.ecommerce.order.security.JwtAuthenticationFilter;
+import com.ecommerce.order.security.JwtUtil;
+import com.ecommerce.order.service.OrderService;
+import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.io.Decoders;
+import io.jsonwebtoken.security.Keys;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
+import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.context.annotation.Import;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.http.MediaType;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.web.servlet.MockMvc;
+
+import java.math.BigDecimal;
+import java.util.Date;
+import java.util.List;
+import java.util.Map;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@WebMvcTest(controllers = {CartController.class, OrderController.class})
+@Import({SecurityConfig.class, JwtAuthenticationFilter.class, JwtUtil.class, GlobalExceptionHandler.class})
+@TestPropertySource(properties = {
+        "jwt.secret=dGhpcy1pcy1hLXRlc3QtMjU2LWJpdC1zZWNyZXQta2V5LWZvci1qd3QtdGVzdGluZy0xMjM0NTY="
+})
+class OrderSecurityIntegrationTest {
+
+    private static final String TEST_JWT_SECRET =
+            "dGhpcy1pcy1hLXRlc3QtMjU2LWJpdC1zZWNyZXQta2V5LWZvci1qd3QtdGVzdGluZy0xMjM0NTY=";
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    @MockBean
+    private OrderService orderService;
+
+    @Test
+    void unauthenticatedAndSpoofedHeaderRequests_return401() throws Exception {
+        mockMvc.perform(get("/api/cart"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.errorCode").value("UNAUTHORIZED"));
+
+        mockMvc.perform(post("/api/orders")
+                        .header("X-User-Id", "999")
+                        .header("X-User-Role", "ADMIN")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"shippingAddress\":\"123 Main St\"}"))
+                .andExpect(status().isUnauthorized());
+
+        String expiredToken = createToken(10L, "cust@example.com", "CUSTOMER", -60_000L);
+        mockMvc.perform(get("/api/orders/my")
+                        .header("Authorization", "Bearer " + expiredToken))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void customerJwt_derivesIdentityFromTokenAndBlocksAdminEndpoints() throws Exception {
+        String customerToken = createToken(10L, "cust@example.com", "CUSTOMER", 300_000L);
+
+        OrderDTO created = new OrderDTO();
+        created.setId(55L);
+        created.setOrderNumber("ORD-55");
+        created.setCustomerId(10L);
+        created.setFinalAmount(new BigDecimal("118.00"));
+        created.setOrderStatus(Order.OrderStatus.PENDING);
+
+        when(orderService.createOrder(eq(10L), any(OrderDTO.CreateOrderRequest.class), eq("idem-xyz")))
+                .thenReturn(created);
+
+        // Even if spoofed X-User-Id header is sent, JWT subject 10L must be used.
+        mockMvc.perform(post("/api/orders")
+                        .header("Authorization", "Bearer " + customerToken)
+                        .header("X-User-Id", "999")
+                        .header("Idempotency-Key", "idem-xyz")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"shippingAddress\":\"221B Baker Street\"}"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.data.customerId").value(10));
+
+        verify(orderService).createOrder(eq(10L), any(OrderDTO.CreateOrderRequest.class), eq("idem-xyz"));
+
+        // Customer blocked from admin endpoints
+        mockMvc.perform(get("/api/orders")
+                        .header("Authorization", "Bearer " + customerToken))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.errorCode").value("FORBIDDEN"));
+
+        mockMvc.perform(get("/api/orders/stats")
+                        .header("Authorization", "Bearer " + customerToken))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(put("/api/orders/55/status")
+                        .header("Authorization", "Bearer " + customerToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"orderStatus\":\"SHIPPED\"}"))
+                .andExpect(status().isForbidden());
+
+        // Cross-customer order access returns 403
+        when(orderService.getOrderById(eq(99L), any(AuthenticatedUser.class)))
+                .thenThrow(new AccessDeniedException("Forbidden"));
+        mockMvc.perform(get("/api/orders/99")
+                        .header("Authorization", "Bearer " + customerToken))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void adminJwt_canAccessAdminEndpointsAndCustomerCartWorks() throws Exception {
+        String adminToken = createToken(1L, "admin@example.com", "ADMIN", 300_000L);
+
+        when(orderService.getAllOrders(0, 20)).thenReturn(new PageImpl<>(List.of()));
+        when(orderService.getDashboardStats()).thenReturn(Map.of("totalOrders", 3L));
+
+        mockMvc.perform(get("/api/orders")
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true));
+
+        mockMvc.perform(get("/api/orders/stats")
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.totalOrders").value(3));
+
+        CartDTO cart = new CartDTO();
+        cart.setCustomerId(1L);
+        cart.setItems(List.of());
+        cart.setSubtotal(BigDecimal.ZERO);
+        when(orderService.getCart(1L)).thenReturn(cart);
+
+        mockMvc.perform(get("/api/cart")
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.customerId").value(1));
+    }
+
+    @Test
+    void validationErrors_return400WithFieldMap() throws Exception {
+        String customerToken = createToken(10L, "cust@example.com", "CUSTOMER", 300_000L);
+
+        mockMvc.perform(post("/api/orders")
+                        .header("Authorization", "Bearer " + customerToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"shippingAddress\":\"   \"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errorCode").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.data.shippingAddress").exists());
+    }
+
+    private String createToken(Long userId, String email, String role, long ttlMillis) {
+        long now = System.currentTimeMillis();
+        return Jwts.builder()
+                .subject(String.valueOf(userId))
+                .claim("email", email)
+                .claim("role", role)
+                .issuedAt(new Date(now))
+                .expiration(new Date(now + ttlMillis))
+                .signWith(Keys.hmacShaKeyFor(Decoders.BASE64.decode(TEST_JWT_SECRET)))
+                .compact();
+    }
+}

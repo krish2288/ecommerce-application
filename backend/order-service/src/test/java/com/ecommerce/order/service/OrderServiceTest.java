@@ -1,0 +1,447 @@
+package com.ecommerce.order.service;
+
+import com.ecommerce.order.client.CatalogClient;
+import com.ecommerce.order.client.InventoryClient;
+import com.ecommerce.order.dto.CartDTO;
+import com.ecommerce.order.dto.CatalogProductResponse;
+import com.ecommerce.order.dto.OrderDTO;
+import com.ecommerce.order.entity.Cart;
+import com.ecommerce.order.entity.CartItem;
+import com.ecommerce.order.entity.Order;
+import com.ecommerce.order.entity.OrderItem;
+import com.ecommerce.order.event.OrderEventProducer;
+import com.ecommerce.order.exception.InsufficientInventoryException;
+import com.ecommerce.order.exception.InvalidRequestException;
+import com.ecommerce.order.exception.OrderStateException;
+import com.ecommerce.order.exception.ResourceNotFoundException;
+import com.ecommerce.order.exception.ServiceUnavailableException;
+import com.ecommerce.order.repository.CartRepository;
+import com.ecommerce.order.repository.OrderItemRepository;
+import com.ecommerce.order.repository.OrderRepository;
+import com.ecommerce.order.security.AuthenticatedUser;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.Pageable;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.transaction.PlatformTransactionManager;
+
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+@ExtendWith(MockitoExtension.class)
+class OrderServiceTest {
+
+    @Mock
+    private OrderRepository orderRepository;
+    @Mock
+    private OrderItemRepository orderItemRepository;
+    @Mock
+    private CartRepository cartRepository;
+    @Mock
+    private CatalogClient catalogClient;
+    @Mock
+    private InventoryClient inventoryClient;
+    @Mock
+    private OrderEventProducer orderEventProducer;
+    @Mock
+    private PlatformTransactionManager transactionManager;
+
+    private OrderService orderService;
+
+    private final AuthenticatedUser customerUser = new AuthenticatedUser(10L, "customer@example.com", "CUSTOMER");
+    private final AuthenticatedUser otherUser = new AuthenticatedUser(20L, "other@example.com", "CUSTOMER");
+    private final AuthenticatedUser adminUser = new AuthenticatedUser(1L, "admin@example.com", "ADMIN");
+
+    @BeforeEach
+    void setUp() {
+        orderService = new OrderService(
+                orderRepository,
+                orderItemRepository,
+                cartRepository,
+                catalogClient,
+                inventoryClient,
+                orderEventProducer,
+                transactionManager
+        );
+        lenient().when(orderRepository.saveAndFlush(any(Order.class))).thenAnswer(inv -> {
+            Order o = inv.getArgument(0);
+            if (o.getId() == null) {
+                o.setId(100L);
+            }
+            return o;
+        });
+        lenient().when(orderRepository.save(any(Order.class))).thenAnswer(inv -> inv.getArgument(0));
+    }
+
+    @Test
+    void addToCart_usesAuthoritativeCatalogPriceAndChecksAvailability() {
+        CatalogProductResponse product = activeProduct(1L, "SKU-1", "Wireless Headphones", "149.99");
+        when(cartRepository.findByCustomerId(10L)).thenReturn(Optional.empty());
+        when(catalogClient.getProductById(1L)).thenReturn(product);
+        when(inventoryClient.checkAvailability(1L, 2)).thenReturn(true);
+        when(cartRepository.save(any(Cart.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        CartDTO.AddItemRequest req = new CartDTO.AddItemRequest();
+        req.setProductId(1L);
+        req.setQuantity(2);
+
+        CartDTO result = orderService.addToCart(10L, req);
+
+        assertThat(result.getCustomerId()).isEqualTo(10L);
+        assertThat(result.getItems()).hasSize(1);
+        assertThat(result.getItems().get(0).getUnitPrice()).isEqualByComparingTo("149.99");
+        assertThat(result.getSubtotal()).isEqualByComparingTo("299.98");
+        assertThat(result.getTotalItems()).isEqualTo(2);
+    }
+
+    @Test
+    void addToCart_rejectsInactiveProduct() {
+        CatalogProductResponse inactive = activeProduct(1L, "SKU-1", "Discontinued Item", "49.99");
+        inactive.setStatus("INACTIVE");
+        when(cartRepository.findByCustomerId(10L)).thenReturn(Optional.empty());
+        when(catalogClient.getProductById(1L)).thenReturn(inactive);
+
+        CartDTO.AddItemRequest req = new CartDTO.AddItemRequest();
+        req.setProductId(1L);
+        req.setQuantity(1);
+
+        assertThatThrownBy(() -> orderService.addToCart(10L, req))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("not active");
+        verify(cartRepository, never()).save(any());
+    }
+
+    @Test
+    void createOrder_consolidatesDuplicateProductsAndAppliesServerTotalsWithFreeShipping() {
+        CatalogProductResponse p1 = activeProduct(1L, "SKU-1", "Laptop Stand", "60.00");
+        when(catalogClient.getProductById(1L)).thenReturn(p1);
+        when(inventoryClient.checkAvailability(1L, 2)).thenReturn(true);
+
+        OrderDTO.OrderItemRequest lineA = new OrderDTO.OrderItemRequest();
+        lineA.setProductId(1L);
+        lineA.setQuantity(1);
+        OrderDTO.OrderItemRequest lineB = new OrderDTO.OrderItemRequest();
+        lineB.setProductId(1L);
+        lineB.setQuantity(1);
+
+        OrderDTO.CreateOrderRequest req = new OrderDTO.CreateOrderRequest();
+        req.setShippingAddress("221B Baker Street");
+        req.setItems(List.of(lineA, lineB));
+
+        OrderDTO created = orderService.createOrder(10L, req, "idem-1");
+
+        // 2 * 60.00 = 120.00 (>= 100 threshold -> free shipping), 18% tax = 21.60, final = 141.60
+        assertThat(created.getItems()).hasSize(1);
+        assertThat(created.getItems().get(0).getQuantity()).isEqualTo(2);
+        assertThat(created.getTotalAmount()).isEqualByComparingTo("120.00");
+        assertThat(created.getTaxAmount()).isEqualByComparingTo("21.60");
+        assertThat(created.getShippingAmount()).isEqualByComparingTo("0.00");
+        assertThat(created.getFinalAmount()).isEqualByComparingTo("141.60");
+        assertThat(created.getOrderStatus()).isEqualTo(Order.OrderStatus.PENDING);
+        assertThat(created.getInventoryStatus()).isEqualTo(Order.InventoryStatus.PENDING);
+
+        verify(orderEventProducer, times(1)).publishOrderCreated(any(Order.class));
+    }
+
+    @Test
+    void createOrder_fromCartClearsCartAndChargesShippingBelowThreshold() {
+        Cart cart = new Cart();
+        cart.setCustomerId(10L);
+        CartItem ci = new CartItem();
+        ci.setProductId(2L);
+        ci.setProductName("USB-C Cable");
+        ci.setUnitPrice(new BigDecimal("19.99"));
+        ci.setQuantity(2);
+        cart.addItem(ci);
+
+        CatalogProductResponse p2 = activeProduct(2L, "SKU-2", "USB-C Cable", "20.00");
+        when(cartRepository.findByCustomerId(10L)).thenReturn(Optional.of(cart));
+        when(catalogClient.getProductById(2L)).thenReturn(p2);
+        when(inventoryClient.checkAvailability(2L, 2)).thenReturn(true);
+
+        OrderDTO.CreateOrderRequest req = new OrderDTO.CreateOrderRequest();
+        req.setShippingAddress("742 Evergreen Terrace");
+
+        OrderDTO created = orderService.createOrder(10L, req, null);
+
+        // Authoritative catalog price (20.00 * 2 = 40.00), tax = 7.20, shipping = 9.99, final = 57.19
+        assertThat(created.getTotalAmount()).isEqualByComparingTo("40.00");
+        assertThat(created.getTaxAmount()).isEqualByComparingTo("7.20");
+        assertThat(created.getShippingAmount()).isEqualByComparingTo("9.99");
+        assertThat(created.getFinalAmount()).isEqualByComparingTo("57.19");
+        assertThat(cart.getItems()).isEmpty();
+    }
+
+    @Test
+    void createOrder_idempotentReplayReturnsExistingOrderAndRejectsPayloadConflict() {
+        OrderDTO.OrderItemRequest line = new OrderDTO.OrderItemRequest();
+        line.setProductId(1L);
+        line.setQuantity(1);
+        OrderDTO.CreateOrderRequest req = new OrderDTO.CreateOrderRequest();
+        req.setShippingAddress("10 Downing Street");
+        req.setItems(List.of(line));
+
+        CatalogProductResponse p1 = activeProduct(1L, "SKU-1", "Keyboard", "80.00");
+        when(catalogClient.getProductById(1L)).thenReturn(p1);
+        when(inventoryClient.checkAvailability(1L, 1)).thenReturn(true);
+
+        ArgumentCaptor<Order> orderCaptor = ArgumentCaptor.forClass(Order.class);
+        orderService.createOrder(10L, req, "key-abc");
+        verify(orderRepository).saveAndFlush(orderCaptor.capture());
+        Order persisted = orderCaptor.getValue();
+
+        when(orderRepository.findByCustomerIdAndIdempotencyKey(10L, "key-abc")).thenReturn(Optional.of(persisted));
+
+        OrderDTO replay = orderService.createOrder(10L, req, "key-abc");
+        assertThat(replay.getOrderNumber()).isEqualTo(persisted.getOrderNumber());
+        verify(orderEventProducer, times(1)).publishOrderCreated(any(Order.class));
+
+        // Different address with same idempotency key must fail with 409 conflict
+        OrderDTO.CreateOrderRequest changedReq = new OrderDTO.CreateOrderRequest();
+        changedReq.setShippingAddress("Different Address");
+        changedReq.setItems(List.of(line));
+
+        assertThatThrownBy(() -> orderService.createOrder(10L, changedReq, "key-abc"))
+                .isInstanceOf(OrderStateException.class)
+                .hasMessageContaining("different order payload");
+    }
+
+    @Test
+    void createOrder_cartCheckoutIdempotentReplayWorksAfterCartCleared() {
+        Cart cart = new Cart();
+        cart.setCustomerId(10L);
+        CartItem ci = new CartItem();
+        ci.setProductId(2L);
+        ci.setProductName("USB-C Cable");
+        ci.setUnitPrice(new BigDecimal("20.00"));
+        ci.setQuantity(2);
+        cart.addItem(ci);
+
+        CatalogProductResponse p2 = activeProduct(2L, "SKU-2", "USB-C Cable", "20.00");
+        when(cartRepository.findByCustomerId(10L)).thenReturn(Optional.of(cart));
+        when(catalogClient.getProductById(2L)).thenReturn(p2);
+        when(inventoryClient.checkAvailability(2L, 2)).thenReturn(true);
+
+        OrderDTO.CreateOrderRequest req = new OrderDTO.CreateOrderRequest();
+        req.setShippingAddress("742 Evergreen Terrace");
+
+        ArgumentCaptor<Order> orderCaptor = ArgumentCaptor.forClass(Order.class);
+        OrderDTO created = orderService.createOrder(10L, req, "cart-idem-1");
+        verify(orderRepository).saveAndFlush(orderCaptor.capture());
+        Order persisted = orderCaptor.getValue();
+
+        // Cart is now empty after checkout; replay with same key & address still succeeds
+        when(orderRepository.findByCustomerIdAndIdempotencyKey(10L, "cart-idem-1"))
+                .thenReturn(Optional.of(persisted));
+        OrderDTO replay = orderService.createOrder(10L, req, "cart-idem-1");
+        assertThat(replay.getOrderNumber()).isEqualTo(created.getOrderNumber());
+        verify(orderEventProducer, times(1)).publishOrderCreated(any(Order.class));
+
+        // Different address with same key & empty cart still throws conflict
+        OrderDTO.CreateOrderRequest conflictReq = new OrderDTO.CreateOrderRequest();
+        conflictReq.setShippingAddress("999 Other Street");
+        assertThatThrownBy(() -> orderService.createOrder(10L, conflictReq, "cart-idem-1"))
+                .isInstanceOf(OrderStateException.class)
+                .hasMessageContaining("different order payload");
+    }
+
+    @Test
+    void createOrder_throwsInsufficientInventoryWhenStockCheckFails() {
+        CatalogProductResponse p1 = activeProduct(1L, "SKU-1", "Sold Out Monitor", "300.00");
+        when(catalogClient.getProductById(1L)).thenReturn(p1);
+        when(inventoryClient.checkAvailability(1L, 5)).thenReturn(false);
+
+        OrderDTO.OrderItemRequest line = new OrderDTO.OrderItemRequest();
+        line.setProductId(1L);
+        line.setQuantity(5);
+        OrderDTO.CreateOrderRequest req = new OrderDTO.CreateOrderRequest();
+        req.setShippingAddress("123 Main St");
+        req.setItems(List.of(line));
+
+        assertThatThrownBy(() -> orderService.createOrder(10L, req, null))
+                .isInstanceOf(InsufficientInventoryException.class);
+        verify(orderRepository, never()).saveAndFlush(any());
+        verify(orderEventProducer, never()).publishOrderCreated(any());
+    }
+
+    @Test
+    void createOrder_recordsRecoverableFailureMarkerWhenKafkaPublishFails() {
+        CatalogProductResponse p1 = activeProduct(1L, "SKU-1", "Mouse", "25.00");
+        when(catalogClient.getProductById(1L)).thenReturn(p1);
+        when(inventoryClient.checkAvailability(1L, 1)).thenReturn(true);
+        doThrow(new ServiceUnavailableException("Broker down", "EVENT_PUBLISH_FAILED"))
+                .when(orderEventProducer).publishOrderCreated(any(Order.class));
+
+        Order orderStub = new Order();
+        orderStub.setId(100L);
+        when(orderRepository.findByIdForUpdate(100L)).thenReturn(Optional.of(orderStub));
+
+        OrderDTO.OrderItemRequest line = new OrderDTO.OrderItemRequest();
+        line.setProductId(1L);
+        line.setQuantity(1);
+        OrderDTO.CreateOrderRequest req = new OrderDTO.CreateOrderRequest();
+        req.setShippingAddress("123 Main St");
+        req.setItems(List.of(line));
+
+        assertThatThrownBy(() -> orderService.createOrder(10L, req, "retry-key"))
+                .isInstanceOf(ServiceUnavailableException.class);
+        assertThat(orderStub.getFailureReason()).contains("Event broker unavailable");
+    }
+
+    @Test
+    void getAndCancelOrder_enforceOwnershipAndStateMachine() {
+        Order order = sampleOrder(100L, 10L, Order.OrderStatus.CONFIRMED, Order.InventoryStatus.RESERVED);
+        when(orderRepository.findWithItemsById(100L)).thenReturn(Optional.of(order));
+        when(orderRepository.findByIdForUpdate(100L)).thenReturn(Optional.of(order));
+
+        // Another customer cannot read or cancel
+        assertThatThrownBy(() -> orderService.getOrderById(100L, otherUser))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> orderService.cancelOrder(100L, otherUser))
+                .isInstanceOf(AccessDeniedException.class);
+
+        // Admin can read
+        assertThat(orderService.getOrderById(100L, adminUser).getOrderNumber()).isEqualTo("ORD-100");
+
+        // Owner can cancel CONFIRMED order -> releases reserved items
+        OrderDTO cancelled = orderService.cancelOrder(100L, customerUser);
+        assertThat(cancelled.getOrderStatus()).isEqualTo(Order.OrderStatus.CANCELLED);
+        assertThat(cancelled.getInventoryStatus()).isEqualTo(Order.InventoryStatus.RELEASED);
+        verify(orderEventProducer).publishOrderCancelled(100L, "ORD-100", 10L, 1L, 2);
+    }
+
+    @Test
+    void updateOrderStatus_enforcesValidTransitionsAndPreconditions() {
+        Order pendingOrder = sampleOrder(100L, 10L, Order.OrderStatus.PENDING, Order.InventoryStatus.PENDING);
+        when(orderRepository.findByIdForUpdate(100L)).thenReturn(Optional.of(pendingOrder));
+
+        // Cannot confirm before inventory is RESERVED and payment COMPLETED
+        assertThatThrownBy(() -> orderService.updateOrderStatus(100L, Order.OrderStatus.CONFIRMED))
+                .isInstanceOf(OrderStateException.class)
+                .hasMessageContaining("before inventory is reserved");
+
+        // Cannot jump straight from PENDING to DELIVERED
+        assertThatThrownBy(() -> orderService.updateOrderStatus(100L, Order.OrderStatus.DELIVERED))
+                .isInstanceOf(OrderStateException.class);
+
+        // Valid progression once reserved & paid
+        pendingOrder.setInventoryStatus(Order.InventoryStatus.RESERVED);
+        pendingOrder.setPaymentStatus(Order.PaymentStatus.COMPLETED);
+        assertThat(orderService.updateOrderStatus(100L, Order.OrderStatus.CONFIRMED).getOrderStatus())
+                .isEqualTo(Order.OrderStatus.CONFIRMED);
+        assertThat(orderService.updateOrderStatus(100L, Order.OrderStatus.PROCESSING).getOrderStatus())
+                .isEqualTo(Order.OrderStatus.PROCESSING);
+        assertThat(orderService.updateOrderStatus(100L, Order.OrderStatus.SHIPPED).getOrderStatus())
+                .isEqualTo(Order.OrderStatus.SHIPPED);
+
+        // Already shipped orders cannot be cancelled
+        assertThatThrownBy(() -> orderService.cancelOrder(100L, customerUser))
+                .isInstanceOf(OrderStateException.class);
+    }
+
+    @Test
+    void getCustomerOrders_validatesPaginationAndBatchLoadsItems() {
+        assertThatThrownBy(() -> orderService.getCustomerOrders(10L, -1, 10, customerUser))
+                .isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> orderService.getCustomerOrders(10L, 0, 101, customerUser))
+                .isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> orderService.getCustomerOrders(10L, 0, 10, otherUser))
+                .isInstanceOf(AccessDeniedException.class);
+
+        Order o1 = sampleOrder(101L, 10L, Order.OrderStatus.CONFIRMED, Order.InventoryStatus.RESERVED);
+        when(orderRepository.findByCustomerIdOrderByCreatedAtDesc(eq(10L), any(Pageable.class)))
+                .thenReturn(new PageImpl<>(List.of(o1)));
+        when(orderItemRepository.findByOrderIdIn(List.of(101L))).thenReturn(o1.getItems());
+
+        Page<OrderDTO> page = orderService.getCustomerOrders(10L, 0, 10, customerUser);
+        assertThat(page.getTotalElements()).isEqualTo(1);
+        assertThat(page.getContent().get(0).getItems()).hasSize(1);
+    }
+
+    @Test
+    void updateCartItem_zeroQuantityRemovesItem() {
+        Cart cart = new Cart();
+        cart.setCustomerId(10L);
+        CartItem item = new CartItem();
+        item.setProductId(5L);
+        item.setQuantity(1);
+        item.setUnitPrice(new BigDecimal("10.00"));
+        cart.addItem(item);
+
+        when(cartRepository.findByCustomerId(10L)).thenReturn(Optional.of(cart));
+        when(cartRepository.save(any(Cart.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        CartDTO updated = orderService.updateCartItem(10L, 5L, 0);
+        assertThat(updated.getItems()).isEmpty();
+        verify(catalogClient, never()).getProductById(anyLong());
+        verify(inventoryClient, never()).checkAvailability(anyLong(), anyInt());
+    }
+
+    @Test
+    void getOrderById_throwsWhenMissing() {
+        when(orderRepository.findWithItemsById(999L)).thenReturn(Optional.empty());
+        assertThatThrownBy(() -> orderService.getOrderById(999L, customerUser))
+                .isInstanceOf(ResourceNotFoundException.class);
+    }
+
+    private CatalogProductResponse activeProduct(Long id, String sku, String name, String finalPrice) {
+        CatalogProductResponse p = new CatalogProductResponse();
+        p.setId(id);
+        p.setSku(sku);
+        p.setName(name);
+        p.setPrice(new BigDecimal(finalPrice));
+        p.setFinalPrice(new BigDecimal(finalPrice));
+        p.setStatus("ACTIVE");
+        return p;
+    }
+
+    private Order sampleOrder(Long id, Long customerId, Order.OrderStatus status, Order.InventoryStatus invStatus) {
+        Order order = new Order();
+        order.setId(id);
+        order.setOrderNumber("ORD-" + id);
+        order.setCustomerId(customerId);
+        order.setTotalAmount(new BigDecimal("100.00"));
+        order.setTaxAmount(new BigDecimal("18.00"));
+        order.setShippingAmount(BigDecimal.ZERO);
+        order.setFinalAmount(new BigDecimal("118.00"));
+        order.setOrderStatus(status);
+        order.setPaymentStatus(Order.PaymentStatus.PENDING);
+        order.setInventoryStatus(invStatus);
+        order.setShippingAddress("221B Baker Street");
+        order.setItems(new ArrayList<>());
+
+        OrderItem item = new OrderItem();
+        item.setId(1L);
+        item.setProductId(1L);
+        item.setProductName("Item 1");
+        item.setQuantity(2);
+        item.setUnitPrice(new BigDecimal("50.00"));
+        item.setSubtotal(new BigDecimal("100.00"));
+        item.setReservationStatus(invStatus == Order.InventoryStatus.RESERVED
+                ? OrderItem.ReservationStatus.RESERVED
+                : OrderItem.ReservationStatus.PENDING);
+        order.addItem(item);
+        return order;
+    }
+}
