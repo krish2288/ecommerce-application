@@ -1,0 +1,222 @@
+package com.ecommerce.catalog.controller;
+
+import com.ecommerce.catalog.config.SecurityConfig;
+import com.ecommerce.catalog.dto.CategoryDTO;
+import com.ecommerce.catalog.dto.ProductDTO;
+import com.ecommerce.catalog.exception.GlobalExceptionHandler;
+import com.ecommerce.catalog.security.JwtAuthenticationFilter;
+import com.ecommerce.catalog.security.JwtUtil;
+import com.ecommerce.catalog.service.ProductService;
+import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.io.Decoders;
+import io.jsonwebtoken.security.Keys;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
+import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.context.annotation.Import;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.http.MediaType;
+import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.web.servlet.MockMvc;
+
+import javax.crypto.SecretKey;
+import java.math.BigDecimal;
+import java.util.Date;
+import java.util.List;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@WebMvcTest(controllers = {ProductController.class, CategoryController.class})
+@Import({SecurityConfig.class, JwtAuthenticationFilter.class, JwtUtil.class, GlobalExceptionHandler.class})
+@TestPropertySource(properties = {
+        "jwt.secret=dGVzdC1zZWNyZXQta2V5LWZvci1qd3QtdG9rZW4tZ2VuZXJhdGlvbi11c2UtYS12ZXJ5LWxvbmctc2VjdXJlLXN0cmluZw=="
+})
+@DisplayName("Catalog Service Security & Controller Tests")
+class CatalogSecurityIntegrationTest {
+
+    private static final String TEST_SECRET =
+            "dGVzdC1zZWNyZXQta2V5LWZvci1qd3QtdG9rZW4tZ2VuZXJhdGlvbi11c2UtYS12ZXJ5LWxvbmctc2VjdXJlLXN0cmluZw==";
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    @MockBean
+    private ProductService productService;
+
+    private String signToken(Long userId, String email, String role, long ttlMillis) {
+        SecretKey key = Keys.hmacShaKeyFor(Decoders.BASE64.decode(TEST_SECRET));
+        long now = System.currentTimeMillis();
+        return Jwts.builder()
+                .subject(String.valueOf(userId))
+                .claim("email", email)
+                .claim("role", role)
+                .issuedAt(new Date(now))
+                .expiration(new Date(now + ttlMillis))
+                .signWith(key)
+                .compact();
+    }
+
+    @Test
+    @DisplayName("Public GET /api/products and /api/categories succeed without authentication")
+    void publicReadEndpoints_PermittedWithoutAuth() throws Exception {
+        when(productService.getAllProducts(anyInt(), anyInt(), anyString(), anyString()))
+                .thenReturn(new PageImpl<>(List.of()));
+        when(productService.getAllCategories()).thenReturn(List.of());
+
+        mockMvc.perform(get("/api/products"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true));
+
+        mockMvc.perform(get("/api/categories"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true));
+    }
+
+    @Test
+    @DisplayName("Unauthenticated write operations return 401 even if X-User-Role=ADMIN header is spoofed")
+    void writeEndpoints_Unauthenticated_ReturnsUnauthorized() throws Exception {
+        String payload = """
+                {
+                  "sku": "TST-001",
+                  "name": "Test Item",
+                  "categoryId": 1,
+                  "price": 19.99
+                }
+                """;
+
+        mockMvc.perform(post("/api/products")
+                        .header("X-User-Role", "ADMIN")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.errorCode").value("UNAUTHORIZED"));
+
+        mockMvc.perform(post("/api/categories")
+                        .header("X-User-Role", "ADMIN")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"NewCat\"}"))
+                .andExpect(status().isUnauthorized());
+
+        verifyNoInteractions(productService);
+    }
+
+    @Test
+    @DisplayName("CUSTOMER role is forbidden from creating, updating, or deleting products and categories")
+    void writeEndpoints_AsCustomer_ReturnsForbidden() throws Exception {
+        String customerToken = signToken(10L, "customer@example.com", "CUSTOMER", 60000L);
+
+        mockMvc.perform(post("/api/products")
+                        .header("Authorization", "Bearer " + customerToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sku\":\"TST-001\",\"name\":\"Item\",\"categoryId\":1,\"price\":19.99}"))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.errorCode").value("FORBIDDEN"));
+
+        mockMvc.perform(put("/api/products/1")
+                        .header("Authorization", "Bearer " + customerToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"Updated\"}"))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(delete("/api/products/1")
+                        .header("Authorization", "Bearer " + customerToken))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(post("/api/categories")
+                        .header("Authorization", "Bearer " + customerToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"Cat\"}"))
+                .andExpect(status().isForbidden());
+
+        verifyNoInteractions(productService);
+    }
+
+    @Test
+    @DisplayName("Invalid or expired JWT is rejected with 401 on protected endpoints")
+    void writeEndpoints_InvalidOrExpiredJwt_ReturnsUnauthorized() throws Exception {
+        String expiredToken = signToken(1L, "admin@example.com", "ADMIN", -5000L);
+
+        mockMvc.perform(delete("/api/products/1")
+                        .header("Authorization", "Bearer " + expiredToken))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.errorCode").value("UNAUTHORIZED"));
+
+        mockMvc.perform(delete("/api/products/1")
+                        .header("Authorization", "Bearer invalid.jwt.token"))
+                .andExpect(status().isUnauthorized());
+
+        verifyNoInteractions(productService);
+    }
+
+    @Test
+    @DisplayName("ADMIN can create product and category, and invalid price returns 400")
+    void adminWriteAndValidation_ReturnsExpectedStatuses() throws Exception {
+        String adminToken = signToken(1L, "admin@example.com", "ADMIN", 60000L);
+
+        ProductDTO created = new ProductDTO();
+        created.setId(5L);
+        created.setSku("ADM-001");
+        created.setName("Admin Product");
+        created.setPrice(new BigDecimal("29.99"));
+        when(productService.createProduct(any(ProductDTO.CreateRequest.class))).thenReturn(created);
+
+        mockMvc.perform(post("/api/products")
+                        .header("Authorization", "Bearer " + adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sku\":\"ADM-001\",\"name\":\"Admin Product\",\"categoryId\":1,\"price\":29.99}"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.data.sku").value("ADM-001"));
+
+        CategoryDTO createdCategory = new CategoryDTO();
+        createdCategory.setId(9L);
+        createdCategory.setName("Books");
+        when(productService.createCategory(any(CategoryDTO.CreateRequest.class))).thenReturn(createdCategory);
+
+        mockMvc.perform(post("/api/categories")
+                        .header("Authorization", "Bearer " + adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"Books\"}"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.data.name").value("Books"));
+
+        // Negative price must trigger Bean Validation 400 Bad Request
+        mockMvc.perform(post("/api/products")
+                        .header("Authorization", "Bearer " + adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sku\":\"BAD-001\",\"name\":\"Bad Price\",\"categoryId\":1,\"price\":-10.00}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errorCode").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.data.price").exists());
+
+        verify(productService).createProduct(any(ProductDTO.CreateRequest.class));
+    }
+
+    @Test
+    @DisplayName("Database constraint violation translates to 409 Conflict")
+    void createProduct_DataIntegrityViolation_ReturnsConflict() throws Exception {
+        String adminToken = signToken(1L, "admin@example.com", "ADMIN", 60000L);
+        when(productService.createProduct(any(ProductDTO.CreateRequest.class)))
+                .thenThrow(new DataIntegrityViolationException("Duplicate entry"));
+
+        mockMvc.perform(post("/api/products")
+                        .header("Authorization", "Bearer " + adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sku\":\"DUP-001\",\"name\":\"Dup\",\"categoryId\":1,\"price\":10.00}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.errorCode").value("DATA_INTEGRITY_VIOLATION"));
+    }
+}
