@@ -1,0 +1,349 @@
+package com.ecommerce.inventory.service;
+
+import com.ecommerce.inventory.dto.InventoryDTO;
+import com.ecommerce.inventory.entity.Inventory;
+import com.ecommerce.inventory.entity.InventoryReservation;
+import com.ecommerce.inventory.exception.DuplicateResourceException;
+import com.ecommerce.inventory.exception.InsufficientInventoryException;
+import com.ecommerce.inventory.exception.InvalidRequestException;
+import com.ecommerce.inventory.exception.InvalidReservationStateException;
+import com.ecommerce.inventory.exception.ResourceNotFoundException;
+import com.ecommerce.inventory.repository.InventoryRepository;
+import com.ecommerce.inventory.repository.InventoryReservationRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.List;
+import java.util.Optional;
+
+/**
+ * Core inventory domain service managing stock balances, pessimistic row-locked
+ * reservations, releases, and confirmations.
+ *
+ * <p>Stock accounting invariant: total physical stock equals
+ * {@code availableQuantity + reservedQuantity}. Reserving moves units from
+ * available to reserved; releasing moves units back; confirming (deducting)
+ * removes units from reserved after order fulfillment/payment.</p>
+ */
+@Service
+@Transactional(readOnly = true)
+public class InventoryService {
+
+    private static final Logger logger = LoggerFactory.getLogger(InventoryService.class);
+
+    private final InventoryRepository inventoryRepository;
+    private final InventoryReservationRepository reservationRepository;
+
+    public InventoryService(
+            InventoryRepository inventoryRepository,
+            InventoryReservationRepository reservationRepository) {
+        this.inventoryRepository = inventoryRepository;
+        this.reservationRepository = reservationRepository;
+    }
+
+    public InventoryDTO getInventoryByProductId(Long productId) {
+        Inventory inventory = inventoryRepository.findByProductId(productId)
+                .orElseThrow(() -> new ResourceNotFoundException("Inventory not found for product: " + productId));
+        return mapToDTO(inventory);
+    }
+
+    public List<InventoryDTO> getAllInventory() {
+        return inventoryRepository.findAll().stream()
+                .map(this::mapToDTO)
+                .toList();
+    }
+
+    public List<InventoryDTO> getLowStockItems() {
+        return inventoryRepository.findLowStockItems().stream()
+                .map(this::mapToDTO)
+                .toList();
+    }
+
+    @Transactional
+    public InventoryDTO createInventory(InventoryDTO.CreateRequest request) {
+        if (inventoryRepository.existsByProductId(request.getProductId())) {
+            throw new DuplicateResourceException("Inventory already exists for product: " + request.getProductId(),
+                    "DUPLICATE_INVENTORY");
+        }
+
+        Inventory inventory = new Inventory();
+        inventory.setProductId(request.getProductId());
+        inventory.setSku(request.getSku().trim());
+        inventory.setAvailableQuantity(request.getAvailableQuantity());
+        inventory.setReservedQuantity(0);
+        inventory.setReorderLevel(request.getReorderLevel() != null ? request.getReorderLevel() : 10);
+        inventory.setWarehouseLocation(trimToNull(request.getWarehouseLocation()));
+
+        inventory = inventoryRepository.save(inventory);
+        logger.info("Inventory created: productId={}, available={}",
+                inventory.getProductId(), inventory.getAvailableQuantity());
+        return mapToDTO(inventory);
+    }
+
+    @Transactional
+    public InventoryDTO updateInventory(Long productId, InventoryDTO.UpdateRequest request) {
+        Inventory inventory = lockInventoryByProductId(productId);
+
+        if (request.getAvailableQuantity() != null) {
+            inventory.setAvailableQuantity(request.getAvailableQuantity());
+        }
+        if (request.getReorderLevel() != null) {
+            inventory.setReorderLevel(request.getReorderLevel());
+        }
+        if (request.getWarehouseLocation() != null) {
+            inventory.setWarehouseLocation(trimToNull(request.getWarehouseLocation()));
+        }
+
+        inventory = inventoryRepository.save(inventory);
+        logger.info("Inventory updated: productId={}", productId);
+        return mapToDTO(inventory);
+    }
+
+    @Transactional
+    public InventoryDTO addStock(Long productId, Integer quantity) {
+        requirePositiveQuantity(quantity);
+        Inventory inventory = lockInventoryByProductId(productId);
+        inventory.setAvailableQuantity(inventory.getAvailableQuantity() + quantity);
+        inventory = inventoryRepository.save(inventory);
+        logger.info("Stock added: productId={}, added={}, available={}",
+                productId, quantity, inventory.getAvailableQuantity());
+        return mapToDTO(inventory);
+    }
+
+    @Transactional
+    public InventoryDTO reserveInventory(Long productId, Integer quantity) {
+        return reserveInventory(productId, quantity, null, null).inventory();
+    }
+
+    /**
+     * Reserves stock atomically under a database pessimistic write lock so concurrent
+     * reservations cannot read stale balances or oversell stock.
+     */
+    @Transactional
+    public ReservationOutcome reserveInventory(
+            Long productId,
+            Integer quantity,
+            Long orderId,
+            String reservationKey) {
+
+        requirePositiveQuantity(quantity);
+        String effectiveKey = resolveReservationKey(productId, orderId, reservationKey);
+
+        // Lock inventory row before inspecting reservation state so concurrent retries serialize cleanly.
+        Inventory inventory = lockInventoryByProductId(productId);
+
+        if (effectiveKey != null) {
+            Optional<InventoryReservation> existing = reservationRepository.findByReservationKeyForUpdate(effectiveKey);
+            if (existing.isPresent()) {
+                InventoryReservation reservation = existing.get();
+                if (reservation.getStatus() == InventoryReservation.ReservationStatus.RESERVED) {
+                    logger.info("Idempotent reservation replay ignored: key={}", effectiveKey);
+                    return new ReservationOutcome(mapToDTO(inventory), false);
+                }
+                throw new InvalidReservationStateException(
+                        "Reservation already finalized with status " + reservation.getStatus(),
+                        "INVALID_RESERVATION_STATE");
+            }
+        }
+
+        // Check availability while holding the inventory lock to prevent concurrent overselling.
+        if (inventory.getAvailableQuantity() < quantity) {
+            throw new InsufficientInventoryException(
+                    String.format("Insufficient stock for product %d. Available: %d, Requested: %d",
+                            productId, inventory.getAvailableQuantity(), quantity));
+        }
+
+        inventory.setAvailableQuantity(inventory.getAvailableQuantity() - quantity);
+        inventory.setReservedQuantity(inventory.getReservedQuantity() + quantity);
+        inventory = inventoryRepository.save(inventory);
+
+        if (effectiveKey != null) {
+            InventoryReservation reservation = new InventoryReservation(effectiveKey, orderId, productId, quantity);
+            reservationRepository.save(reservation);
+        }
+
+        logger.info("Inventory reserved: productId={}, quantity={}, available={}, reserved={}",
+                productId, quantity, inventory.getAvailableQuantity(), inventory.getReservedQuantity());
+        return new ReservationOutcome(mapToDTO(inventory), true);
+    }
+
+    @Transactional
+    public void releaseInventory(Long productId, Integer quantity) {
+        releaseInventory(productId, quantity, null, null);
+    }
+
+    /**
+     * Releases previously reserved stock back to available stock.
+     * Reuses reservation state when an order/reservation key is provided so duplicate
+     * release events cannot inflate available stock.
+     */
+    @Transactional
+    public boolean releaseInventory(
+            Long productId,
+            Integer quantity,
+            Long orderId,
+            String reservationKey) {
+
+        requirePositiveQuantity(quantity);
+        String effectiveKey = resolveReservationKey(productId, orderId, reservationKey);
+
+        Inventory inventory = lockInventoryByProductId(productId);
+        int releaseQuantity = quantity;
+
+        if (effectiveKey != null) {
+            InventoryReservation reservation = reservationRepository.findByReservationKeyForUpdate(effectiveKey)
+                    .orElseThrow(() -> new ResourceNotFoundException(
+                            "Reservation not found for key: " + effectiveKey, "RESERVATION_NOT_FOUND"));
+
+            if (reservation.getStatus() == InventoryReservation.ReservationStatus.RELEASED) {
+                logger.info("Idempotent release replay ignored: key={}", effectiveKey);
+                return false;
+            }
+            if (reservation.getStatus() == InventoryReservation.ReservationStatus.CONFIRMED) {
+                throw new InvalidReservationStateException(
+                        "Cannot release an already confirmed reservation: " + effectiveKey);
+            }
+            releaseQuantity = reservation.getQuantity();
+            if (inventory.getReservedQuantity() < releaseQuantity) {
+                throw new InvalidReservationStateException(
+                        String.format("Reserved balance (%d) is lower than release quantity (%d)",
+                                inventory.getReservedQuantity(), releaseQuantity));
+            }
+            reservation.setStatus(InventoryReservation.ReservationStatus.RELEASED);
+            reservationRepository.save(reservation);
+        } else if (inventory.getReservedQuantity() < releaseQuantity) {
+            throw new InvalidReservationStateException(
+                    String.format("Cannot release %d units when only %d units are reserved",
+                            releaseQuantity, inventory.getReservedQuantity()));
+        }
+
+        inventory.setReservedQuantity(inventory.getReservedQuantity() - releaseQuantity);
+        inventory.setAvailableQuantity(inventory.getAvailableQuantity() + releaseQuantity);
+        inventoryRepository.save(inventory);
+
+        logger.info("Inventory released: productId={}, quantity={}, available={}, reserved={}",
+                productId, releaseQuantity, inventory.getAvailableQuantity(), inventory.getReservedQuantity());
+        return true;
+    }
+
+    @Transactional
+    public void deductInventory(Long productId, Integer quantity) {
+        deductInventory(productId, quantity, null, null);
+    }
+
+    /**
+     * Confirms a reservation by permanently deducting reserved stock once an order is finalized.
+     */
+    @Transactional
+    public boolean deductInventory(
+            Long productId,
+            Integer quantity,
+            Long orderId,
+            String reservationKey) {
+
+        requirePositiveQuantity(quantity);
+        String effectiveKey = resolveReservationKey(productId, orderId, reservationKey);
+
+        Inventory inventory = lockInventoryByProductId(productId);
+        int deductQuantity = quantity;
+
+        if (effectiveKey != null) {
+            InventoryReservation reservation = reservationRepository.findByReservationKeyForUpdate(effectiveKey)
+                    .orElseThrow(() -> new ResourceNotFoundException(
+                            "Reservation not found for key: " + effectiveKey, "RESERVATION_NOT_FOUND"));
+
+            if (reservation.getStatus() == InventoryReservation.ReservationStatus.CONFIRMED) {
+                logger.info("Idempotent confirmation replay ignored: key={}", effectiveKey);
+                return false;
+            }
+            if (reservation.getStatus() == InventoryReservation.ReservationStatus.RELEASED) {
+                throw new InvalidReservationStateException(
+                        "Cannot confirm a released reservation: " + effectiveKey);
+            }
+            deductQuantity = reservation.getQuantity();
+            if (inventory.getReservedQuantity() < deductQuantity) {
+                throw new InvalidReservationStateException(
+                        String.format("Reserved balance (%d) is lower than confirmation quantity (%d)",
+                                inventory.getReservedQuantity(), deductQuantity));
+            }
+            reservation.setStatus(InventoryReservation.ReservationStatus.CONFIRMED);
+            reservationRepository.save(reservation);
+        } else if (inventory.getReservedQuantity() < deductQuantity) {
+            throw new InvalidReservationStateException(
+                    String.format("Cannot deduct %d units when only %d units are reserved",
+                            deductQuantity, inventory.getReservedQuantity()));
+        }
+
+        inventory.setReservedQuantity(inventory.getReservedQuantity() - deductQuantity);
+        inventoryRepository.save(inventory);
+
+        logger.info("Inventory deducted: productId={}, quantity={}, reserved={}",
+                productId, deductQuantity, inventory.getReservedQuantity());
+        return true;
+    }
+
+    public boolean checkAvailability(Long productId, Integer quantity) {
+        requirePositiveQuantity(quantity);
+        return inventoryRepository.findByProductId(productId)
+                .map(inv -> inv.getAvailableQuantity() >= quantity)
+                .orElse(false);
+    }
+
+    private Inventory lockInventoryByProductId(Long productId) {
+        return inventoryRepository.findByProductIdForUpdate(productId)
+                .orElseThrow(() -> new ResourceNotFoundException("Inventory not found for product: " + productId));
+    }
+
+    private void requirePositiveQuantity(Integer quantity) {
+        if (quantity == null || quantity < 1) {
+            throw new InvalidRequestException("Quantity must be at least 1", "INVALID_QUANTITY");
+        }
+    }
+
+    private String resolveReservationKey(Long productId, Long orderId, String reservationKey) {
+        if (reservationKey != null && !reservationKey.trim().isEmpty()) {
+            return reservationKey.trim();
+        }
+        if (orderId != null) {
+            return "order-" + orderId + "-product-" + productId;
+        }
+        return null;
+    }
+
+    private String trimToNull(String value) {
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    private InventoryDTO mapToDTO(Inventory inventory) {
+        InventoryDTO dto = new InventoryDTO();
+        dto.setId(inventory.getId());
+        dto.setProductId(inventory.getProductId());
+        dto.setSku(inventory.getSku());
+        dto.setAvailableQuantity(inventory.getAvailableQuantity());
+        dto.setReservedQuantity(inventory.getReservedQuantity());
+        dto.setReorderLevel(inventory.getReorderLevel());
+        dto.setWarehouseLocation(inventory.getWarehouseLocation());
+        dto.setUpdatedAt(inventory.getUpdatedAt());
+
+        if (inventory.getAvailableQuantity() == 0) {
+            dto.setStockStatus("OUT_OF_STOCK");
+        } else if (inventory.getAvailableQuantity() <= inventory.getReorderLevel()) {
+            dto.setStockStatus("LOW_STOCK");
+        } else {
+            dto.setStockStatus("IN_STOCK");
+        }
+        return dto;
+    }
+
+    /**
+     * Outcome returned for idempotent reservation attempts.
+     */
+    public record ReservationOutcome(InventoryDTO inventory, boolean newlyReserved) {
+    }
+}

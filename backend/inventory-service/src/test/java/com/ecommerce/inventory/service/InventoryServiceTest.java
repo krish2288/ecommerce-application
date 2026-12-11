@@ -1,0 +1,202 @@
+package com.ecommerce.inventory.service;
+
+import com.ecommerce.inventory.dto.InventoryDTO;
+import com.ecommerce.inventory.entity.Inventory;
+import com.ecommerce.inventory.entity.InventoryReservation;
+import com.ecommerce.inventory.exception.DuplicateResourceException;
+import com.ecommerce.inventory.exception.InsufficientInventoryException;
+import com.ecommerce.inventory.exception.InvalidRequestException;
+import com.ecommerce.inventory.exception.InvalidReservationStateException;
+import com.ecommerce.inventory.exception.ResourceNotFoundException;
+import com.ecommerce.inventory.repository.InventoryRepository;
+import com.ecommerce.inventory.repository.InventoryReservationRepository;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.InjectMocks;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
+
+@ExtendWith(MockitoExtension.class)
+@DisplayName("InventoryService Unit Tests")
+class InventoryServiceTest {
+
+    @Mock
+    private InventoryRepository inventoryRepository;
+
+    @Mock
+    private InventoryReservationRepository reservationRepository;
+
+    @InjectMocks
+    private InventoryService inventoryService;
+
+    private Inventory testInventory;
+
+    @BeforeEach
+    void setUp() {
+        testInventory = new Inventory(1L, "ELEC-001", 20, 5);
+        testInventory.setId(1L);
+        testInventory.setReservedQuantity(0);
+    }
+
+    @Test
+    @DisplayName("Create Inventory - Success and Duplicate Rejection")
+    void createInventory_SuccessAndDuplicate() {
+        InventoryDTO.CreateRequest req = new InventoryDTO.CreateRequest();
+        req.setProductId(50L);
+        req.setSku("NEW-050");
+        req.setAvailableQuantity(15);
+        req.setReorderLevel(3);
+
+        when(inventoryRepository.existsByProductId(50L)).thenReturn(false);
+        when(inventoryRepository.save(any(Inventory.class))).thenAnswer(inv -> {
+            Inventory saved = inv.getArgument(0);
+            saved.setId(10L);
+            return saved;
+        });
+
+        InventoryDTO result = inventoryService.createInventory(req);
+        assertEquals(50L, result.getProductId());
+        assertEquals(15, result.getAvailableQuantity());
+        assertEquals(0, result.getReservedQuantity());
+        assertEquals("IN_STOCK", result.getStockStatus());
+
+        when(inventoryRepository.existsByProductId(50L)).thenReturn(true);
+        assertThrows(DuplicateResourceException.class, () -> inventoryService.createInventory(req));
+    }
+
+    @Test
+    @DisplayName("Get Inventory - Success and Missing Product Exception")
+    void getInventoryByProductId_SuccessAndNotFound() {
+        when(inventoryRepository.findByProductId(1L)).thenReturn(Optional.of(testInventory));
+        InventoryDTO dto = inventoryService.getInventoryByProductId(1L);
+        assertEquals("ELEC-001", dto.getSku());
+        assertEquals(20, dto.getAvailableQuantity());
+
+        when(inventoryRepository.findByProductId(999L)).thenReturn(Optional.empty());
+        assertThrows(ResourceNotFoundException.class, () -> inventoryService.getInventoryByProductId(999L));
+    }
+
+    @Test
+    @DisplayName("Add Stock - Increases available quantity and rejects non-positive input")
+    void addStock_SuccessAndInvalidQuantity() {
+        when(inventoryRepository.findByProductIdForUpdate(1L)).thenReturn(Optional.of(testInventory));
+        when(inventoryRepository.save(any(Inventory.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        InventoryDTO updated = inventoryService.addStock(1L, 10);
+        assertEquals(30, updated.getAvailableQuantity());
+
+        assertThrows(InvalidRequestException.class, () -> inventoryService.addStock(1L, 0));
+        assertThrows(InvalidRequestException.class, () -> inventoryService.addStock(1L, -5));
+    }
+
+    @Test
+    @DisplayName("Reserve Stock - Moves available to reserved and prevents overselling")
+    void reserveInventory_SuccessAndInsufficientStock() {
+        when(inventoryRepository.findByProductIdForUpdate(1L)).thenReturn(Optional.of(testInventory));
+        when(inventoryRepository.save(any(Inventory.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        InventoryService.ReservationOutcome outcome = inventoryService.reserveInventory(1L, 8, 100L, null);
+        assertTrue(outcome.newlyReserved());
+        assertEquals(12, outcome.inventory().getAvailableQuantity());
+        assertEquals(8, outcome.inventory().getReservedQuantity());
+        verify(reservationRepository).save(any(InventoryReservation.class));
+
+        assertThrows(InsufficientInventoryException.class,
+                () -> inventoryService.reserveInventory(1L, 50, 101L, null));
+        assertThrows(InvalidRequestException.class,
+                () -> inventoryService.reserveInventory(1L, 0));
+        assertThrows(InvalidRequestException.class,
+                () -> inventoryService.reserveInventory(1L, -2));
+    }
+
+    @Test
+    @DisplayName("Reserve Stock - Duplicate reservation key is idempotent")
+    void reserveInventory_DuplicateKey_Idempotent() {
+        InventoryReservation existing = new InventoryReservation("order-100-product-1", 100L, 1L, 5);
+        existing.setStatus(InventoryReservation.ReservationStatus.RESERVED);
+        testInventory.setAvailableQuantity(15);
+        testInventory.setReservedQuantity(5);
+
+        when(inventoryRepository.findByProductIdForUpdate(1L)).thenReturn(Optional.of(testInventory));
+        when(reservationRepository.findByReservationKeyForUpdate("order-100-product-1"))
+                .thenReturn(Optional.of(existing));
+
+        InventoryService.ReservationOutcome replay = inventoryService.reserveInventory(1L, 5, 100L, null);
+
+        assertFalse(replay.newlyReserved());
+        assertEquals(15, replay.inventory().getAvailableQuantity());
+        assertEquals(5, replay.inventory().getReservedQuantity());
+        verify(inventoryRepository, never()).save(any());
+    }
+
+    @Test
+    @DisplayName("Release Stock - Restores available stock once and ignores duplicate release")
+    void releaseInventory_SuccessAndIdempotentReplay() {
+        InventoryReservation reservation = new InventoryReservation("order-200-product-1", 200L, 1L, 6);
+        reservation.setStatus(InventoryReservation.ReservationStatus.RESERVED);
+        testInventory.setAvailableQuantity(14);
+        testInventory.setReservedQuantity(6);
+
+        when(inventoryRepository.findByProductIdForUpdate(1L)).thenReturn(Optional.of(testInventory));
+        when(reservationRepository.findByReservationKeyForUpdate("order-200-product-1"))
+                .thenReturn(Optional.of(reservation));
+
+        boolean released = inventoryService.releaseInventory(1L, 6, 200L, null);
+        assertTrue(released);
+        assertEquals(20, testInventory.getAvailableQuantity());
+        assertEquals(0, testInventory.getReservedQuantity());
+        assertEquals(InventoryReservation.ReservationStatus.RELEASED, reservation.getStatus());
+
+        // Second release for the same order must NOT inflate available stock beyond 20.
+        boolean replay = inventoryService.releaseInventory(1L, 6, 200L, null);
+        assertFalse(replay);
+        assertEquals(20, testInventory.getAvailableQuantity());
+    }
+
+    @Test
+    @DisplayName("Confirm (Deduct) Stock - Deducts reserved once and rejects invalid state transitions")
+    void deductInventory_SuccessIdempotentAndInvalidTransition() {
+        InventoryReservation reservation = new InventoryReservation("order-300-product-1", 300L, 1L, 4);
+        reservation.setStatus(InventoryReservation.ReservationStatus.RESERVED);
+        testInventory.setAvailableQuantity(16);
+        testInventory.setReservedQuantity(4);
+
+        when(inventoryRepository.findByProductIdForUpdate(1L)).thenReturn(Optional.of(testInventory));
+        when(reservationRepository.findByReservationKeyForUpdate("order-300-product-1"))
+                .thenReturn(Optional.of(reservation));
+
+        assertTrue(inventoryService.deductInventory(1L, 4, 300L, null));
+        assertEquals(16, testInventory.getAvailableQuantity());
+        assertEquals(0, testInventory.getReservedQuantity());
+        assertEquals(InventoryReservation.ReservationStatus.CONFIRMED, reservation.getStatus());
+
+        // Duplicate deduction is idempotent
+        assertFalse(inventoryService.deductInventory(1L, 4, 300L, null));
+
+        // Releasing an already confirmed reservation must fail
+        assertThrows(InvalidReservationStateException.class,
+                () -> inventoryService.releaseInventory(1L, 4, 300L, null));
+    }
+
+    @Test
+    @DisplayName("Direct release or deduct without reservation key cannot create phantom stock or negative reserved")
+    void directReleaseOrDeduct_ExceedingReserved_ThrowsInvalidReservationState() {
+        testInventory.setReservedQuantity(2);
+        when(inventoryRepository.findByProductIdForUpdate(1L)).thenReturn(Optional.of(testInventory));
+
+        assertThrows(InvalidReservationStateException.class,
+                () -> inventoryService.releaseInventory(1L, 5));
+        assertThrows(InvalidReservationStateException.class,
+                () -> inventoryService.deductInventory(1L, 5));
+        assertEquals(20, testInventory.getAvailableQuantity());
+        assertEquals(2, testInventory.getReservedQuantity());
+    }
+}
