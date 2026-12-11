@@ -1,0 +1,82 @@
+server:
+  port: ${NOTIFICATION_SERVICE_PORT:8086}
+
+spring:
+  application:
+    name: notification-service
+  config:
+    # Load the centralized root .env regardless of launch working directory.
+    import:
+      - optional:file:.env[.properties]
+      - optional:file:../.env[.properties]
+      - optional:file:../../.env[.properties]
+  datasource:
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:3306}/${MYSQL_NOTIFICATION_DB}?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+    username: ${MYSQL_APP_USER}
+    password: ${MYSQL_APP_PASSWORD}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      # Constrain pool size for local multi-service development on 8 GB RAM
+      maximum-pool-size: 5
+      minimum-idle: 1
+      connection-timeout: 10000
+      idle-timeout: 300000
+      max-lifetime: 1800000
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    show-sql: false
+    properties:
+      hibernate:
+        format_sql: false
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: false
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    consumer:
+      group-id: notification-service-group
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    listener:
+      # Acknowledge offsets only after notification and deduplication records commit durably.
+      ack-mode: manual_immediate
+
+# No default secret fallback: startup fails fast if JWT_SECRET is missing.
+jwt:
+  secret: ${JWT_SECRET}
+
+notification:
+  delivery:
+    default-channel: ${NOTIFICATION_DEFAULT_CHANNEL:EMAIL}
+    max-retry-attempts: ${NOTIFICATION_MAX_RETRY_ATTEMPTS:3}
+    simulated:
+      enabled: ${NOTIFICATION_SIMULATED_ENABLED:true}
+      default-outcome: ${NOTIFICATION_SIMULATED_DEFAULT_OUTCOME:SENT}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: when_authorized
+
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /swagger-ui.html
+
+logging:
+  level:
+    root: INFO
+    com.ecommerce.notification: INFO
+    org.springframework.kafka: INFO
+    org.springframework.security: WARN
+    org.hibernate.SQL: WARN
